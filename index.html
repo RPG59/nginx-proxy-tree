@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>nginx proxy graph</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #c9d1d9; overflow: hidden; }
+
+  #toolbar {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 10;
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 16px; background: #161b22; border-bottom: 1px solid #30363d;
+  }
+  #toolbar label { font-size: 13px; color: #8b949e; }
+  #search {
+    padding: 5px 10px; border-radius: 6px; border: 1px solid #30363d;
+    background: #0d1117; color: #c9d1d9; font-size: 13px; width: 260px;
+  }
+  #search:focus { outline: none; border-color: #58a6ff; }
+  #search::placeholder { color: #484f58; }
+  #file-input { display: none; }
+  .btn {
+    padding: 5px 12px; border-radius: 6px; border: 1px solid #30363d;
+    background: #21262d; color: #c9d1d9; font-size: 13px; cursor: pointer;
+  }
+  .btn:hover { background: #30363d; }
+  #stats { font-size: 12px; color: #8b949e; margin-left: auto; }
+
+  .legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: #8b949e; }
+  .legend-item { display: flex; align-items: center; gap: 5px; }
+  .legend-line { width: 28px; height: 0; border-top: 2px solid; }
+  .legend-line.proxy { border-color: #30363d; }
+  .legend-line.proxy_localhost { border-color: #d29922; border-top-style: dashed; }
+
+  #tooltip {
+    position: fixed; pointer-events: none; z-index: 20;
+    padding: 8px 12px; border-radius: 6px; font-size: 12px;
+    background: #1c2028; border: 1px solid #30363d; color: #c9d1d9;
+    display: none; max-width: 400px;
+  }
+  #tooltip .label { font-weight: 600; color: #58a6ff; margin-bottom: 4px; }
+  #tooltip .detail { color: #8b949e; }
+
+  svg { display: block; }
+
+  .link { stroke: #30363d; stroke-width: 1.2; }
+  .link.proxy_localhost { stroke: #d29922; stroke-dasharray: 5 3; }
+  .link.highlighted { stroke: #58a6ff; stroke-width: 2.5; }
+  .link.proxy_localhost.highlighted { stroke: #d29922; stroke-width: 2.5; }
+  .link.dimmed { stroke-opacity: 0.08; }
+
+  .arrow { fill: #30363d; }
+  .arrow.proxy_localhost { fill: #d29922; }
+  .arrow.highlighted { fill: #58a6ff; }
+  .arrow.proxy_localhost.highlighted { fill: #d29922; }
+  .arrow.dimmed { fill-opacity: 0.08; }
+
+  .node circle { fill: #238636; stroke: #2ea043; stroke-width: 1.5; cursor: grab; }
+  .node circle.search-match { fill: #d29922; stroke: #e3b341; }
+  .node circle.dimmed { opacity: 0.1; }
+  .node text { fill: #c9d1d9; font-size: 11px; pointer-events: none; }
+  .node text.dimmed { opacity: 0.1; }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <label for="file-input" class="btn">Load graph.json</label>
+  <input type="file" id="file-input" accept=".json">
+  <input type="text" id="search" placeholder="Search nodes…">
+  <div class="legend">
+    <div class="legend-item"><span class="legend-line proxy"></span> proxy</div>
+    <div class="legend-item"><span class="legend-line proxy_localhost"></span> via localhost</div>
+  </div>
+  <span id="stats"></span>
+</div>
+
+<div id="tooltip">
+  <div class="label"></div>
+  <div class="detail"></div>
+</div>
+
+<svg id="canvas"></svg>
+
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<script>
+const svg = d3.select("#canvas");
+const tooltip = document.getElementById("tooltip");
+const searchInput = document.getElementById("search");
+const statsEl = document.getElementById("stats");
+const fileInput = document.getElementById("file-input");
+
+let width = window.innerWidth;
+let height = window.innerHeight;
+svg.attr("width", width).attr("height", height);
+
+const g = svg.append("g");
+
+// zoom
+const zoom = d3.zoom()
+  .scaleExtent([0.05, 8])
+  .on("zoom", (e) => g.attr("transform", e.transform));
+svg.call(zoom);
+
+// arrow marker
+svg.append("defs").selectAll("marker")
+  .data(["arrow-proxy", "arrow-proxy_localhost"])
+  .join("marker")
+    .attr("id", d => d)
+    .attr("viewBox", "0 -5 10 10")
+    .attr("refX", 20)
+    .attr("refY", 0)
+    .attr("markerWidth", 6)
+    .attr("markerHeight", 6)
+    .attr("orient", "auto")
+  .append("path")
+    .attr("d", "M0,-5L10,0L0,5")
+    .attr("class", d => d === "arrow-proxy_localhost" ? "arrow proxy_localhost" : "arrow");
+
+let linkG, nodeG, simulation;
+let nodesData = [], linksData = [];
+
+function renderGraph(graph) {
+  g.selectAll("*").remove();
+
+  const nodeMap = new Map();
+  graph.nodes.forEach((id, i) => {
+    nodeMap.set(id, { id, index: i });
+  });
+
+  nodesData = [...nodeMap.values()];
+  linksData = graph.edges
+    .filter(e => nodeMap.has(e.from) && nodeMap.has(e.to))
+    .map(e => ({
+      source: e.from,
+      target: e.to,
+      type: e.type || "proxy",
+    }));
+
+  statsEl.textContent = `${nodesData.length} nodes · ${linksData.length} edges`;
+
+  // adjacency for highlight
+  const adj = new Map();
+  nodesData.forEach(n => adj.set(n.id, new Set()));
+  linksData.forEach(l => {
+    adj.get(typeof l.source === "object" ? l.source.id : l.source).add(typeof l.target === "object" ? l.target.id : l.target);
+    adj.get(typeof l.target === "object" ? l.target.id : l.target).add(typeof l.source === "object" ? l.source.id : l.source);
+  });
+
+  linkG = g.append("g")
+    .selectAll("line")
+    .data(linksData)
+    .join("line")
+      .attr("class", d => "link " + d.type)
+      .attr("marker-end", d => `url(#arrow-${d.type})`);
+
+  nodeG = g.append("g")
+    .selectAll("g")
+    .data(nodesData)
+    .join("g")
+      .attr("class", "node")
+      .call(d3.drag()
+        .on("start", dragStart)
+        .on("drag", dragging)
+        .on("end", dragEnd));
+
+  nodeG.append("circle")
+    .attr("r", d => 4 + Math.min(8, (adj.get(d.id).size) * 0.8));
+
+  nodeG.append("text")
+    .attr("dx", d => 6 + Math.min(8, (adj.get(d.id).size) * 0.8))
+    .attr("dy", "0.35em")
+    .text(d => d.id.length > 45 ? d.id.slice(0, 42) + "…" : d.id);
+
+  // hover
+  nodeG
+    .on("mouseenter", (event, d) => {
+      const neighbors = adj.get(d.id);
+      nodeG.select("circle").classed("dimmed", n => n.id !== d.id && !neighbors.has(n.id));
+      nodeG.select("text").classed("dimmed", n => n.id !== d.id && !neighbors.has(n.id));
+      linkG.classed("highlighted", l => srcId(l) === d.id || tgtId(l) === d.id);
+      linkG.classed("dimmed", l => srcId(l) !== d.id && tgtId(l) !== d.id);
+
+      const incoming = linksData.filter(l => tgtId(l) === d.id).map(l => srcId(l));
+      const outgoing = linksData.filter(l => srcId(l) === d.id);
+
+      tooltip.style.display = "block";
+      tooltip.querySelector(".label").textContent = d.id;
+      let details = `In: ${incoming.length} · Out: ${outgoing.length}`;
+      const localEdges = outgoing.filter(l => l.type === "proxy_localhost");
+      if (localEdges.length) {
+        details += `\nvia localhost: ${localEdges.map(l => tgtId(l)).join(", ")}`;
+      }
+      tooltip.querySelector(".detail").textContent = details;
+    })
+    .on("mousemove", (event) => {
+      tooltip.style.left = (event.clientX + 14) + "px";
+      tooltip.style.top = (event.clientY - 10) + "px";
+    })
+    .on("mouseleave", () => {
+      nodeG.select("circle").classed("dimmed", false);
+      nodeG.select("text").classed("dimmed", false);
+      linkG.classed("highlighted", false).classed("dimmed", false);
+      tooltip.style.display = "none";
+    });
+
+  simulation = d3.forceSimulation(nodesData)
+    .force("link", d3.forceLink(linksData).id(d => d.id).distance(120))
+    .force("charge", d3.forceManyBody().strength(-200))
+    .force("center", d3.forceCenter(width / 2, height / 2))
+    .force("collision", d3.forceCollide(20))
+    .on("tick", ticked);
+}
+
+function srcId(l) { return typeof l.source === "object" ? l.source.id : l.source; }
+function tgtId(l) { return typeof l.target === "object" ? l.target.id : l.target; }
+
+function ticked() {
+  linkG
+    .attr("x1", d => d.source.x)
+    .attr("y1", d => d.source.y)
+    .attr("x2", d => d.target.x)
+    .attr("y2", d => d.target.y);
+  nodeG.attr("transform", d => `translate(${d.x},${d.y})`);
+}
+
+function dragStart(event, d) {
+  if (!event.active) simulation.alphaTarget(0.3).restart();
+  d.fx = d.x; d.fy = d.y;
+}
+function dragging(event, d) { d.fx = event.x; d.fy = event.y; }
+function dragEnd(event, d) {
+  if (!event.active) simulation.alphaTarget(0);
+  d.fx = null; d.fy = null;
+}
+
+// search
+searchInput.addEventListener("input", () => {
+  const q = searchInput.value.trim().toLowerCase();
+  if (!nodeG) return;
+  if (!q) {
+    nodeG.select("circle").classed("search-match", false);
+    return;
+  }
+  nodeG.select("circle").classed("search-match", d => d.id.toLowerCase().includes(q));
+});
+
+// file load
+fileInput.addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    try {
+      const graph = JSON.parse(ev.target.result);
+      renderGraph(graph);
+    } catch (err) {
+      alert("Invalid JSON: " + err.message);
+    }
+  };
+  reader.readAsText(file);
+});
+
+// resize
+window.addEventListener("resize", () => {
+  width = window.innerWidth;
+  height = window.innerHeight;
+  svg.attr("width", width).attr("height", height);
+});
+
+// try loading graph.json from same directory
+fetch("graph.json")
+  .then(r => { if (r.ok) return r.json(); throw new Error(); })
+  .then(renderGraph)
+  .catch(() => {});
+</script>
+</body>
+</html>
